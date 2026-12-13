@@ -1190,6 +1190,7 @@ function App(){
   const [user,setUser]=useState(undefined);
   const [dbData,setDbData]=useState(null);
   const [syncState,setSyncState]=useState('ok');
+  const [syncError,setSyncError]=useState('');
   const [activeGroupId,setActiveGroupId]=useState(null);
   const unsubSnapshotRef=useRef(null);
 
@@ -1205,9 +1206,10 @@ function App(){
             // Übrige Felder (z. B. alte reviews) werden mitgeführt, damit set() sie nicht löscht
             if(snap.exists){const d=snap.data();setDbData({...d,groups:d.groups||[]});}
             else{setDbData({groups:[]});}
-            setSyncState('ok');
+            // Fehlerstatus nicht durch lokale Snapshots überdecken; er wird erst nach erfolgreichem Speichern zurückgesetzt
+            setSyncState(st=>st==='error'?'error':(snap.metadata.hasPendingWrites?'syncing':'ok'));
           },
-          err=>{console.error('Firestore:',err.code,err.message);setSyncState('error');setDbData(d=>d||{groups:[]});}
+          err=>{console.error('Firestore:',err.code,err.message);setSyncState('error');setSyncError(`Lesen: ${err.code}`);setDbData(d=>d||{groups:[]});}
         );
       }else{
         if(unsubSnapshotRef.current){unsubSnapshotRef.current();unsubSnapshotRef.current=null;}
@@ -1220,9 +1222,16 @@ function App(){
   const save=useCallback(newData=>{
     if(!user)return;
     setSyncState('syncing');
-    _db.collection('splitter').doc(user.uid).set(newData).catch(err=>{
-      console.error('Save:',err);setSyncState('error');showToast('Fehler beim Speichern!');
-    });
+    const fail=err=>{
+      // Fehlercode sichtbar machen (z. B. permission-denied = Security Rules lehnen ab)
+      console.error('Speichern fehlgeschlagen:',err&&err.code,err&&err.message,err);
+      setSyncState('error');
+      setSyncError(`${(err&&err.code)||'Fehler'}: ${(err&&err.message)||err}`);
+      showToast(`Fehler beim Speichern (${(err&&err.code)||'unbekannt'})`);
+    };
+    try{
+      _db.collection('splitter').doc(user.uid).set(newData).then(()=>{setSyncState('ok');setSyncError('');}).catch(fail);
+    }catch(err){fail(err);}   // ungültige Daten (z. B. undefined-Werte) werfen synchron
   },[user]);
 
   /* Screens */
@@ -1261,6 +1270,7 @@ function App(){
           <div style={{display:'flex',alignItems:'center',marginTop:5,gap:6}}>
             <span className={syncState==='syncing'?'syncing':''} style={{display:'inline-block',width:8,height:8,borderRadius:'50%',background:syncDotColor,flexShrink:0}}/>
             <span style={{fontSize:12,color:'var(--text2)',fontWeight:600}}>{syncLabel}</span>
+            {syncState==='error'&&syncError&&<span style={{fontSize:11,color:'var(--danger)',fontWeight:700,marginLeft:6}} title={syncError}>{syncError.slice(0,80)}</span>}
           </div>
         </div>
         <div style={{display:'flex',alignItems:'center',gap:10,flexWrap:'wrap'}}>
