@@ -135,6 +135,27 @@ function distribute(total,weights,cur){
 }
 function expParticipants(e){return e.participants&&e.participants.length?e.participants:Object.keys(e.splits||{});}
 function isPending(e){return e.amount===null||e.amount===undefined;}
+function parseRate(v){const n=parseFloat(String(v??'').replace(',','.'));return n>0?n:null;}
+// Wechselkurs from→to zum Datum über Frankfurter (EZB-Referenzkurse, ohne API-Key).
+// Liefert {rate,date}; date ist der tatsächlich verwendete Kurstag (Wochenende/Feiertag → letzter Kurs davor).
+async function fetchFxRate(date,from,to){
+  const today=new Date().toISOString().slice(0,10);
+  const d=date&&date<=today?date:today;
+  try{
+    const r=await fetch(`https://api.frankfurter.dev/v1/${d}?base=${from}&symbols=${to}`);
+    if(r.ok){const j=await r.json();const rate=j&&j.rates&&j.rates[to];if(rate>0)return{rate,date:j.date||d};}
+  }catch(e){}
+  // Fallback auf v2; bei fehlendem Kurs bis zu 7 Tage zurückgehen
+  for(let i=0;i<7;i++){
+    const dt=new Date(d+'T12:00:00Z');dt.setUTCDate(dt.getUTCDate()-i);
+    const ds=dt.toISOString().slice(0,10);
+    try{
+      const r=await fetch(`https://api.frankfurter.dev/v2/rate/${from.toLowerCase()}/${to.toLowerCase()}?date=${ds}`);
+      if(r.ok){const j=await r.json();if(j&&j.rate>0)return{rate:j.rate,date:j.date||ds};}
+    }catch(e){}
+  }
+  throw new Error(`Kein Kurs für ${from}→${to} am ${date}`);
+}
 function roundCur(v,cur){const f=10**curDecimals(cur);return Math.round(v*f)/f;}
 // CSV: Textzelle exportieren – Formel-Injection verhindern (=,+,-,@ am Anfang) und bei Bedarf quoten
 function csvText(v){
@@ -342,13 +363,27 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
   const personColor=name=>personColorFn(name,people);
 
   const update=patch=>onUpdate({...group,...patch});
+
+  /* ── Verrechnung: getrennt je Währung oder gemeinsam in Basiswährung ── */
+  const combined=(group.settleMode||'separate')==='combined';
+  const baseCur=group.baseCurrency||'EUR';
+  const fx=group.fx||{};   // {CHF:{mode:'daily'|'fixed',rate:'1.065'}} – rate = Wert von 1 Fremdwährung in Basiswährung
+  // Kurs eines Eintrags (Ausgabe/Zahlung) in die Basiswährung; null = Kurs fehlt
+  const rateFor=item=>{
+    if(item.currency===baseCur)return 1;
+    if(item.fxSource==='manual'&&item.fxBase===baseCur&&item.fxRate>0)return item.fxRate;
+    const cfg=fx[item.currency]||{mode:'daily'};
+    if(cfg.mode==='fixed')return parseRate(cfg.rate);
+    return item.fxSource==='api'&&item.fxBase===baseCur&&item.fxRate>0?item.fxRate:null;
+  };
+  const setFxCfg=(cur,patch)=>update({fx:{...fx,[cur]:{mode:'daily',rate:'',...(fx[cur]||{}),...patch}}});
   const setPeople=v=>update({people:typeof v==='function'?v(people):v});
   const setExpenses=v=>update({expenses:typeof v==='function'?v(expenses):v});
   const setPayments=v=>update({payments:typeof v==='function'?v(payments):v});
 
   const openPaymentForm=()=>{
     setEditingPaymentId(null);
-    setPaymentForm({from:people[0]||'',to:people[1]||'',amount:'',currency:'EUR',date:new Date().toISOString().slice(0,10),note:''});
+    setPaymentForm({from:people[0]||'',to:people[1]||'',amount:'',currency:combined?baseCur:'EUR',date:new Date().toISOString().slice(0,10),note:''});
     setShowPaymentForm(true);
   };
   const paymentFormRef=useRef();
@@ -369,7 +404,12 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
     if(paymentForm.from===paymentForm.to){alert('Von und An dürfen nicht gleich sein.');return;}
     const amt=roundCur(parseFloat(paymentForm.amount),paymentForm.currency);
     if(isNaN(amt)||amt<=0){alert('Ungültiger Betrag.');return;}
-    const entry={id:editingPaymentId||uid(),from:paymentForm.from,to:paymentForm.to,amount:amt,currency:paymentForm.currency,date:paymentForm.date||new Date().toISOString().slice(0,10),note:paymentForm.note.trim()};
+    const pDate=paymentForm.date||new Date().toISOString().slice(0,10);
+    const prevP=editingPaymentId?payments.find(x=>x.id===editingPaymentId):null;
+    // Abgerufenen Kurs behalten, solange Währung und Datum gleich bleiben
+    const keepFx=prevP&&prevP.fxSource==='api'&&prevP.currency===paymentForm.currency&&prevP.date===pDate;
+    const entry={id:editingPaymentId||uid(),from:paymentForm.from,to:paymentForm.to,amount:amt,currency:paymentForm.currency,date:pDate,note:paymentForm.note.trim(),
+      fxRate:keepFx?prevP.fxRate:null,fxDate:keepFx?prevP.fxDate:null,fxBase:keepFx?prevP.fxBase:null,fxSource:keepFx?'api':null};
     if(editingPaymentId){
       setPayments(ps=>ps.map(p=>p.id===editingPaymentId?entry:p));
       showToast('Zahlung aktualisiert ✓');
@@ -407,7 +447,7 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
 
   const openForm=()=>{
     setEditingId(null);
-    setForm({desc:'',amount:'',currency:'EUR',paidBy:people[0]||'',participants:[...people],splitMode:'equal',customSplits:{},pctSplits:{},date:new Date().toISOString().slice(0,10),vormerkung:false,category:null});
+    setForm({desc:'',amount:'',currency:combined?baseCur:'EUR',paidBy:'',participants:[...people],splitMode:'equal',customSplits:{},pctSplits:{},date:new Date().toISOString().slice(0,10),vormerkung:false,category:null,fxRate:''});
     setShowForm(true);
   };
 
@@ -428,6 +468,7 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
       pctSplits,
       date:e.date&&e.date.match(/^\d{4}-\d{2}-\d{2}$/)?e.date:new Date().toISOString().slice(0,10),
       vormerkung:e.vormerkung||false,
+      fxRate:e.fxSource==='manual'&&e.fxRate?String(e.fxRate):'',
       category:e.category||null
     });
     setShowForm(true);
@@ -437,7 +478,17 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
   const saveExpense=()=>{
     const cat=EXPENSE_CATEGORIES.find(c=>c.id===form.category);
     const descFinal=form.desc.trim()||(cat?cat.label:'');
+    if(!form.paidBy){alert('Bitte auswählen, wer bezahlt hat.');return;}
     const pending=form.vormerkung&&(form.amount===''||form.amount===undefined);
+    // Kursfelder: manueller Kurs > bereits abgerufener Kurs (gleiche Währung + Datum) > neu abrufen
+    const dateFinal=form.date||new Date().toISOString().slice(0,10);
+    const manualRate=form.currency!==baseCur?parseRate(form.fxRate):null;
+    if(form.fxRate&&String(form.fxRate).trim()&&form.currency!==baseCur&&!manualRate){alert('Ungültiger Kurs.');return;}
+    const prevE=editingId?expenses.find(x=>x.id===editingId):null;
+    let fxF={fxRate:null,fxDate:null,fxBase:null,fxSource:null};
+    if(manualRate)fxF={fxRate:manualRate,fxDate:dateFinal,fxBase:baseCur,fxSource:'manual'};
+    else if(prevE&&prevE.fxSource==='api'&&prevE.currency===form.currency&&prevE.date===dateFinal)
+      fxF={fxRate:prevE.fxRate,fxDate:prevE.fxDate,fxBase:prevE.fxBase,fxSource:'api'};
     if(!descFinal||(!pending&&(form.amount===''||form.amount===undefined))||!form.paidBy||form.participants.length===0){alert('Bitte Betrag, Zahler und beteiligte Personen ausfüllen.');return;}
     if(pending){
       // Vormerkung ohne Betrag: Beteiligte und Aufteilungsart merken, Anteile entstehen beim Nachtragen
@@ -448,7 +499,7 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
         if(Math.abs(totalPct-100)>0.1){alert(`Prozente müssen 100% ergeben (aktuell: ${totalPct.toFixed(1)}%)`);return;}
         pctPending=Object.fromEntries(form.participants.map(p=>[p,parseFloat(form.pctSplits[p])||0]));
       }
-      const entry={id:editingId||uid(),desc:descFinal,amount:null,currency:form.currency,paidBy:form.paidBy,splits:{},participants:[...form.participants],splitMode:form.splitMode,pctSplits:pctPending,date:form.date||new Date().toISOString().slice(0,10),vormerkung:true,category:form.category||null};
+      const entry={id:editingId||uid(),desc:descFinal,amount:null,currency:form.currency,paidBy:form.paidBy,splits:{},participants:[...form.participants],splitMode:form.splitMode,pctSplits:pctPending,date:dateFinal,vormerkung:true,category:form.category||null,...fxF};
       if(editingId)setExpenses(ex=>ex.map(e=>e.id===editingId?entry:e));
       else setExpenses(ex=>[...ex,entry]);
       showToast('Vormerkung ohne Betrag gespeichert ✓');
@@ -473,7 +524,7 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
       splits=Object.fromEntries(vals);
     }
     if(Object.keys(splits).length===0){alert('Mindestens eine Person muss einen Anteil haben.');return;}
-    const entry={id:editingId||uid(),desc:descFinal,amount:amt,currency:form.currency,paidBy:form.paidBy,splits,participants:[...form.participants],splitMode:form.splitMode,pctSplits:pctStore,date:form.date||new Date().toISOString().slice(0,10),vormerkung:form.vormerkung||false,category:form.category||null};
+    const entry={id:editingId||uid(),desc:descFinal,amount:amt,currency:form.currency,paidBy:form.paidBy,splits,participants:[...form.participants],splitMode:form.splitMode,pctSplits:pctStore,date:dateFinal,vormerkung:form.vormerkung||false,category:form.category||null,...fxF};
     if(editingId){
       setExpenses(ex=>ex.map(e=>e.id===editingId?entry:e));
       showToast('Ausgabe aktualisiert ✓');
@@ -525,25 +576,67 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
 
   /* ── Computed ── */
   const usedCurrencies=[...new Set([...expenses.map(e=>e.currency),...payments.map(p=>p.currency)])];
-  const settlementByCurrency=useMemo(()=>{
-    const result={};
-    usedCurrencies.forEach(cur=>{
+  // Im gemeinsamen Modus gibt es nur eine Abrechnung in der Basiswährung
+  const settleCurs=combined?(usedCurrencies.length?[baseCur]:[]):usedCurrencies;
+  const foreignCurs=[...new Set([...expenses.map(e=>e.currency),...payments.map(p=>p.currency)])].filter(c=>c!==baseCur);
+  const fxKey=JSON.stringify(fx);
+  const {settlementByCurrency,missingFx}=useMemo(()=>{
+    const result={};let missing=0;
+    settleCurs.forEach(cur=>{
       const balances={};people.forEach(p=>balances[p]=0);
-      // Expense-based balances
-      // Only include non-vormerkung expenses in settlement
-      expenses.filter(e=>e.currency===cur&&!e.vormerkung).forEach(e=>{
-        if(balances[e.paidBy]!==undefined)balances[e.paidBy]+=e.amount;
-        Object.entries(e.splits).forEach(([p,share])=>{if(balances[p]!==undefined)balances[p]-=share;});
+      // Vormerkungen (auch ohne Betrag) fließen nicht in die Abrechnung ein
+      expenses.filter(e=>!e.vormerkung&&!isPending(e)&&(combined||e.currency===cur)).forEach(e=>{
+        const r=combined?rateFor(e):1;
+        if(r===null){missing++;return;}
+        if(balances[e.paidBy]!==undefined)balances[e.paidBy]+=e.amount*r;
+        Object.entries(e.splits).forEach(([p,share])=>{if(balances[p]!==undefined)balances[p]-=share*r;});
       });
-      // Apply recorded payments: payer's balance increases, receiver's decreases
-      payments.filter(p=>p.currency===cur).forEach(p=>{
-        if(balances[p.from]!==undefined)balances[p.from]+=p.amount;
-        if(balances[p.to]!==undefined)balances[p.to]-=p.amount;
+      // Erfasste Zahlungen: Zahler-Saldo steigt, Empfänger-Saldo sinkt
+      payments.filter(p=>combined||p.currency===cur).forEach(p=>{
+        const r=combined?rateFor(p):1;
+        if(r===null){missing++;return;}
+        if(balances[p.from]!==undefined)balances[p.from]+=p.amount*r;
+        if(balances[p.to]!==undefined)balances[p.to]-=p.amount*r;
       });
       result[cur]={balances,transactions:simplifyDebts({...balances})};
     });
-    return result;
-  },[expenses,payments,people,usedCurrencies.join()]);
+    return {settlementByCurrency:result,missingFx:missing};
+  },[expenses,payments,people,settleCurs.join(),combined,baseCur,fxKey]);
+
+  /* ── Tageskurse automatisch abrufen und an Ausgabe/Zahlung speichern ── */
+  const [fxState,setFxState]=useState({loading:false,error:''});
+  const fxTried=useRef(new Set());
+  const latestRef=useRef();
+  latestRef.current={group,onUpdate};
+  const needsFetch=it=>combined&&it.currency!==baseCur&&!isPending(it)&&((fx[it.currency]||{}).mode||'daily')==='daily'&&rateFor(it)===null;
+  const runFxFetch=async force=>{
+    if(force)fxTried.current.clear();
+    const keys=[...new Set([...expenses,...payments].filter(needsFetch).map(it=>`${it.currency}|${it.date}`))].filter(k=>!fxTried.current.has(k));
+    if(!keys.length)return;
+    keys.forEach(k=>fxTried.current.add(k));
+    setFxState({loading:true,error:''});
+    const got={};let failed=0;
+    for(const k of keys){
+      const [cur,date]=k.split('|');
+      try{got[k]=await fetchFxRate(date,cur,baseCur);}catch(e){failed++;console.warn(e.message);}
+    }
+    if(Object.keys(got).length){
+      // Auf den aktuellsten Gruppenstand anwenden, damit zwischenzeitliche Änderungen nicht verloren gehen
+      const {group:g,onUpdate:up}=latestRef.current;
+      const patch=it=>{
+        const r=got[`${it.currency}|${it.date}`];
+        if(!r||it.currency===baseCur||isPending(it)||(it.fxSource==='manual'&&it.fxBase===baseCur))return it;
+        return{...it,fxRate:r.rate,fxDate:r.date,fxBase:baseCur,fxSource:'api'};
+      };
+      up({...g,expenses:(g.expenses||[]).map(patch),payments:(g.payments||[]).map(patch)});
+    }
+    setFxState({loading:false,error:failed?`${failed} Kurs(e) konnten nicht abgerufen werden – Internetverbindung prüfen oder fixen/manuellen Kurs nutzen.`:''});
+  };
+  useEffect(()=>{runFxFetch(false);},[expenses,payments,combined,baseCur,fxKey]);
+  const takeTodayRate=async cur=>{
+    try{const r=await fetchFxRate(new Date().toISOString().slice(0,10),cur,baseCur);setFxCfg(cur,{mode:'fixed',rate:String(r.rate)});showToast(`Kurs vom ${r.date} übernommen ✓`);}
+    catch(e){showToast('Kurs konnte nicht abgerufen werden');}
+  };
 
   const totalByCurrency=useMemo(()=>{
     const t={};expenses.filter(e=>!e.vormerkung).forEach(e=>{t[e.currency]=(t[e.currency]||0)+e.amount;});return t;
@@ -551,7 +644,7 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
 
   const pendingCount=expenses.filter(isPending).length;
   const vormerkCount=expenses.filter(e=>e.vormerkung).length;
-  const totalTxCount=usedCurrencies.reduce((s,c)=>s+(settlementByCurrency[c]?.transactions.length||0),0);
+  const totalTxCount=settleCurs.reduce((s,c)=>s+(settlementByCurrency[c]?.transactions.length||0),0);
 
   const customTotal=useMemo(()=>
     form.splitMode==='custom'?form.participants.reduce((s,p)=>s+(parseFloat(form.customSplits[p])||0),0):0,
@@ -595,15 +688,30 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
           </select>
         </div>
       </div>
-      <div className="grid2">
-        <div><label className="label">Bezahlt von *</label>
-          <select value={form.paidBy} onChange={e=>setForm({...form,paidBy:e.target.value})}>
-            {people.map(p=><option key={p} value={p}>{p}</option>)}
-          </select>
+      <div>
+        <label className="label">Bezahlt von *</label>
+        <div style={{display:'flex',flexWrap:'wrap',gap:7,marginTop:5}}>
+          {people.map(p=>{const [bg,tc]=personColor(p);const sel=form.paidBy===p;return(
+            <div key={p} className={`chip ${sel?'selected':''}`}
+              style={sel?{}:{background:bg,color:tc,borderColor:'transparent'}}
+              onClick={()=>setForm({...form,paidBy:sel?'':p})}>
+              <div className="avatar" style={{width:18,height:18,fontSize:9,background:sel?'rgba(255,255,255,.25)':tc+'22',color:sel?'#fff':tc}}>{initials(p)}</div>
+              {p}
+            </div>
+          );})}
         </div>
+      </div>
+      <div className="grid2">
         <div><label className="label">Datum</label>
           <input type="date" value={form.date} onChange={e=>setForm({...form,date:e.target.value})}/>
         </div>
+        {combined&&form.currency!==baseCur?(
+          <div><label className="label">Kurs 1 {form.currency} = ? {baseCur} (optional)</label>
+            <input type="text" inputMode="decimal"
+              placeholder={(fx[form.currency]||{}).mode==='fixed'?`fix: ${(fx[form.currency]||{}).rate||'–'}`:'Tageskurs automatisch'}
+              value={form.fxRate||''} onChange={e=>setForm({...form,fxRate:e.target.value})}/>
+          </div>
+        ):<div/>}
       </div>
       <div>
         <label className="label">Beteiligte Personen *</label>
@@ -820,6 +928,11 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
                           {e.desc}
                         </p>
                         <p style={{fontSize:12,color:'var(--text2)',fontWeight:600}}>{e.paidBy} · {e.date}</p>
+                        {combined&&e.currency!==baseCur&&!isPending(e)&&(()=>{const r=rateFor(e);return(
+                          <p style={{fontSize:11,fontWeight:700,color:r===null?'var(--danger)':'var(--text3)'}}
+                            title={r===null?'':`Kurs ${r} (${e.fxSource==='manual'?'manuell':(fx[e.currency]||{}).mode==='fixed'?'fix':'EZB '+(e.fxDate||'')})`}>
+                            {r===null?'Kurs fehlt':`≈ ${fmtAmt(e.amount*r,baseCur)}`}
+                          </p>);})()}
                       </div>
                     </div>
                     <div style={{display:'flex',alignItems:'center',gap:8}}>
@@ -861,6 +974,56 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
       {/* ── ABRECHNUNG ── */}
       {tab==='settlement'&&(
         <div>
+          {/* Verrechnungs-Einstellungen */}
+          <div className="card" style={{marginBottom:'1.5rem'}}>
+            <p className="section-title">Verrechnung</p>
+            <div style={{display:'flex',gap:8,marginBottom:combined?14:0}}>
+              {[['separate','Je Währung getrennt'],['combined','Gemeinsam in Basiswährung']].map(([mode,lbl])=>{const sel=(group.settleMode||'separate')===mode;return(
+                <button key={mode} style={{flex:1,borderRadius:'999px',fontWeight:700,fontSize:12,
+                  background:sel?'var(--accent)':'transparent',color:sel?'#fff':'var(--text2)',borderColor:sel?'var(--accent)':'var(--border2)'}}
+                  onClick={()=>update({settleMode:mode})}>{lbl}</button>
+              );})}
+            </div>
+            {combined&&(
+              <div style={{display:'flex',flexDirection:'column',gap:10}}>
+                <div className="row">
+                  <span style={{fontSize:13,fontWeight:700,color:'var(--text2)',minWidth:110}}>Basiswährung</span>
+                  <select value={baseCur} onChange={e=>update({baseCurrency:e.target.value})} style={{maxWidth:160}}>
+                    {CURRENCIES.map(c=><option key={c.code} value={c.code}>{c.code} ({c.symbol})</option>)}
+                  </select>
+                </div>
+                {foreignCurs.length===0
+                  ?<p style={{fontSize:12,color:'var(--text3)',fontWeight:600}}>Alle Einträge sind in {baseCur} – keine Umrechnung nötig.</p>
+                  :foreignCurs.map(cur=>{const cfg=fx[cur]||{mode:'daily',rate:''};return(
+                    <div key={cur} className="row" style={{flexWrap:'wrap'}}>
+                      <span style={{fontSize:13,fontWeight:700,color:'var(--text2)',minWidth:110}}>1 {cur} =</span>
+                      {[['daily','Tageskurs'],['fixed','Fix']].map(([m,l])=>(
+                        <div key={m} className={`chip ${cfg.mode===m?'selected':''}`} onClick={()=>setFxCfg(cur,{mode:m})}>{l}</div>
+                      ))}
+                      {cfg.mode==='fixed'?(
+                        <>
+                          <input type="text" inputMode="decimal" placeholder="z.B. 1,065" value={cfg.rate||''} style={{width:110}}
+                            onChange={e=>setFxCfg(cur,{rate:e.target.value})}/>
+                          <span style={{fontSize:13,fontWeight:700,color:'var(--text3)'}}>{baseCur}</span>
+                          <button className="btn-ghost btn-sm" onClick={()=>takeTodayRate(cur)}>Heutiger Kurs</button>
+                        </>
+                      ):<span style={{fontSize:11,color:'var(--text3)',fontWeight:600}}>EZB-Kurs zum Ausgabedatum, wird gespeichert</span>}
+                    </div>
+                  );})}
+                {fxState.loading&&<p style={{fontSize:12,color:'var(--text2)',fontWeight:700}}>Kurse werden abgerufen…</p>}
+                {fxState.error&&(
+                  <div className="row" style={{flexWrap:'wrap'}}>
+                    <p style={{fontSize:12,color:'var(--danger)',fontWeight:700,flex:1}}>{fxState.error}</p>
+                    <button className="btn-ghost btn-sm" onClick={()=>runFxFetch(true)}>Erneut versuchen</button>
+                  </div>
+                )}
+                {missingFx>0&&!fxState.loading&&(
+                  <p style={{fontSize:12,color:'var(--danger)',fontWeight:700}}>⚠ {missingFx} {missingFx===1?'Eintrag':'Einträge'} ohne Kurs – nicht in der Abrechnung enthalten</p>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Zahlungen erfassen */}
           <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'1rem',flexWrap:'wrap',gap:8}}>
             <p className="section-title" style={{marginBottom:0}}>Überwiesene Zahlungen</p>
@@ -964,16 +1127,17 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
           )}
 
           {/* Settlement per currency */}
-          {usedCurrencies.length===0?<div className="empty">Noch keine Ausgaben</div>:(
-            usedCurrencies.map(cur=>{
+          {settleCurs.length===0?<div className="empty">Noch keine Ausgaben</div>:(
+            settleCurs.map(cur=>{
               const {balances:curBal,transactions:curTxs}=settlementByCurrency[cur];
-              const curPayments=payments.filter(p=>p.currency===cur);
+              const curPayments=combined?payments:payments.filter(p=>p.currency===cur);
               return(
                 <div key={cur} style={{marginBottom:'2rem'}}>
                   <div style={{display:'flex',alignItems:'center',gap:10,marginBottom:12}}>
                     <span style={{fontSize:11,fontWeight:800,color:'var(--text3)',textTransform:'uppercase',letterSpacing:'.08em'}}>Abrechnung</span>
                     <span style={{background:'#FDE8D0',color:'#B05A10',borderRadius:999,padding:'3px 12px',fontSize:13,fontWeight:800}}>{cur}</span>
                     {curPayments.length>0&&<span style={{fontSize:11,color:'var(--success)',fontWeight:700}}>✓ {curPayments.length} Zahlung{curPayments.length>1?'en':''} eingerechnet</span>}
+                    {combined&&foreignCurs.length>0&&<span style={{fontSize:11,color:'var(--text3)',fontWeight:700}}>inkl. umgerechneter {foreignCurs.join(', ')}</span>}
                   </div>
                   <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(140px,1fr))',gap:10,marginBottom:'1rem'}}>
                     {people.map(p=>{
