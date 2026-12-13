@@ -117,6 +117,44 @@ function fmtDate(iso){
   const m=iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   return m?`${m[3]}.${m[2]}.${m[1]}`:iso;
 }
+function curDecimals(cur){return cur==='JPY'?0:2;}
+// Verteilt einen Betrag centgenau nach Gewichten (Restcents an die größten Nachkommareste),
+// sodass die Summe der Anteile immer exakt dem Betrag entspricht. Gewichte <= 0 werden ignoriert.
+function distribute(total,weights,cur){
+  const f=10**curDecimals(cur);
+  const keys=Object.keys(weights).filter(k=>weights[k]>0);
+  const sumW=keys.reduce((s,k)=>s+weights[k],0);
+  if(!keys.length||sumW<=0)return{};
+  const sign=total<0?-1:1;
+  const units=Math.round(Math.abs(total)*f);
+  const raw=keys.map(k=>units*weights[k]/sumW);
+  const base=raw.map(Math.floor);
+  const rest=units-base.reduce((a,b)=>a+b,0);
+  raw.map((r,i)=>[r-base[i],i]).sort((a,b)=>b[0]-a[0]).slice(0,rest).forEach(([,i])=>base[i]++);
+  return Object.fromEntries(keys.map((k,i)=>[k,sign*base[i]/f]));
+}
+function roundCur(v,cur){const f=10**curDecimals(cur);return Math.round(v*f)/f;}
+// CSV: Textzelle exportieren – Formel-Injection verhindern (=,+,-,@ am Anfang) und bei Bedarf quoten
+function csvText(v){
+  let t=String(v??'');
+  if(/^[=+\-@\t\r]/.test(t))t="'"+t;
+  return /[";\n\r]/.test(t)?'"'+t.replace(/"/g,'""')+'"':t;
+}
+// CSV: eine Zeile unter Beachtung von Anführungszeichen zerlegen
+function splitCsvLine(line,delim){
+  const out=[];let cur='',q=false;
+  for(let i=0;i<line.length;i++){
+    const c=line[i];
+    if(q){if(c==='"'){if(line[i+1]==='"'){cur+='"';i++;}else q=false;}else cur+=c;}
+    else if(c==='"')q=true;
+    else if(c===delim){out.push(cur);cur='';}
+    else cur+=c;
+  }
+  out.push(cur);
+  return out.map(x=>x.trim());
+}
+// Beim Import die Schutz-Apostrophe aus dem Export wieder entfernen
+function csvUnescape(t){return /^'[=+\-@]/.test(t)?t.slice(1):t;}
 function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2);}
 function simplifyDebts(balances){
   const cred=[],debt=[];
@@ -137,11 +175,11 @@ function simplifyDebts(balances){
 
 /* ══ CSV PARSER ══════════════════════════════ */
 function parseCsv(text,people){
-  // Supports ; and , as delimiter, optional quotes
-  const lines=text.trim().split(/\r?\n/).filter(Boolean);
+  // Trennzeichen ; oder , · Felder optional in Anführungszeichen
+  const lines=text.trim().split(/\r?\n/).filter(l=>l.trim());
   if(lines.length<2)throw new Error('CSV leer oder ungültig');
   const delim=lines[0].includes(';')?';':',';
-  const parseRow=row=>row.split(delim).map(c=>c.trim().replace(/^["']|["']$/g,''));
+  const parseRow=row=>splitCsvLine(row,delim);
   const headers=parseRow(lines[0]).map(h=>h.toLowerCase());
   const idx={
     person:  headers.findIndex(h=>h.includes('person')),
@@ -150,8 +188,11 @@ function parseCsv(text,people){
     currency:headers.findIndex(h=>h.includes('währung')||h.includes('currency')||h.includes('waehrung')),
     ratio:   headers.findIndex(h=>h.includes('aufteil')||h.includes('ratio')||h.includes('anteil')),
     date:    headers.findIndex(h=>h.includes('datum')||h.includes('date')),
+    parts:   headers.findIndex(h=>h.includes('beteiligt')||h.includes('participant')),
   };
   if(idx.person<0||idx.desc<0||idx.amount<0)throw new Error('Pflicht-Spalten fehlen: Person, Beschreibung, Betrag');
+  // Namen in der Spalte „Beteiligte“: mit | trennen (bei ;-CSV auch mit ,)
+  const partSep=delim===';'?/[|,]/:/\|/;
 
   const allPeople=new Set(people);
   const expenses=[];
@@ -159,44 +200,68 @@ function parseCsv(text,people){
 
   lines.slice(1).forEach((line,i)=>{
     const row=parseRow(line);
-    const person=(row[idx.person]||'').trim();
-    const desc=(row[idx.desc]||'').trim();
+    const z=`Zeile ${i+2}`;
+    const person=csvUnescape(row[idx.person]||'');
+    const desc=csvUnescape(row[idx.desc]||'');
     const amount=parseFloat((row[idx.amount]||'').replace(',','.'));
-    const currency=idx.currency>=0?(row[idx.currency]||'EUR').toUpperCase():'EUR';
-    const ratio=idx.ratio>=0?parseFloat((row[idx.ratio]||'1').replace(',','.')):1;
-    // Date: accept MM.DD.YY, DD.MM.YYYY, YYYY-MM-DD, or fallback to today
+    const currency=idx.currency>=0&&row[idx.currency]?row[idx.currency].toUpperCase():'EUR';
+    const ratioRaw=idx.ratio>=0?(row[idx.ratio]||'').replace(',','.'):'';
+    const ratio=ratioRaw===''?1:parseFloat(ratioRaw);
+    const participants=idx.parts>=0&&row[idx.parts]
+      ?[...new Set(row[idx.parts].split(partSep).map(x=>csvUnescape(x.trim())).filter(Boolean))]
+      :null;
+
+    // Datum: TT.MM.JJ, TT.MM.JJJJ oder JJJJ-MM-TT; leer → heute
     let date=new Date().toISOString().slice(0,10);
     if(idx.date>=0&&row[idx.date]){
       const raw=row[idx.date].trim();
-      // MM.DD.YY  e.g. 07.15.24
-      const mdyShort=raw.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2})$/);
-      // DD.MM.YYYY e.g. 15.07.2024
-      const dmyLong=raw.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
-      // YYYY-MM-DD e.g. 2024-07-15
-      const isoFmt=/^\d{4}-\d{2}-\d{2}$/.test(raw);
-      if(mdyShort){
-        const year=parseInt(mdyShort[3])<50?`20${mdyShort[3]}`:`19${mdyShort[3]}`;
-        date=`${year}-${mdyShort[1].padStart(2,'0')}-${mdyShort[2].padStart(2,'0')}`;
-      } else if(dmyLong){
-        date=`${dmyLong[3]}-${dmyLong[2].padStart(2,'0')}-${dmyLong[1].padStart(2,'0')}`;
-      } else if(isoFmt){
-        date=raw;
-      }
+      let y,m,d;
+      const dmy=raw.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2}|\d{4})$/);
+      const iso=raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if(dmy){d=+dmy[1];m=+dmy[2];y=dmy[3].length===2?2000+(+dmy[3]):+dmy[3];}
+      else if(iso){y=+iso[1];m=+iso[2];d=+iso[3];}
+      const valid=y&&m>=1&&m<=12&&d>=1&&d<=new Date(y,m,0).getDate();
+      if(!valid){errors.push(`${z}: ungültiges Datum „${raw}“ (erwartet TT.MM.JJ, TT.MM.JJJJ oder JJJJ-MM-TT)`);return;}
+      date=`${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
     }
 
-    if(!person||!desc||isNaN(amount)){errors.push(`Zeile ${i+2}: ungültig`);return;}
-    if(isNaN(ratio)||Math.abs(ratio)>1){errors.push(`Zeile ${i+2}: Aufteilverhältnis muss zwischen -1 und 1 liegen`);return;}
+    if(!person||!desc||isNaN(amount)){errors.push(`${z}: Person, Beschreibung oder Betrag fehlt/ungültig`);return;}
+    if(isNaN(ratio)||ratio<0||ratio>1){errors.push(`${z}: Aufteilverhältnis muss zwischen 0 und 1 liegen`);return;}
+    if(!CURRENCIES.some(c=>c.code===currency)){errors.push(`${z}: unbekannte Währung „${currency}“`);return;}
     allPeople.add(person);
+    if(participants)participants.forEach(p=>allPeople.add(p));
 
-    // payer pays their own share = amount*ratio
-    // rest split equally among all OTHER known people at import time
-    const payerShare=Math.round(amount*ratio*100)/100;
-    const splits={[person]:payerShare};
-    // remaining split note: stored as ratio-based, resolved after import when people list is known
-    expenses.push({id:uid(),desc,amount,currency,paidBy:person,splits,_ratio:ratio,date});
+    // Aufteilung wird nach dem Import aufgelöst, wenn die vollständige Personenliste feststeht
+    expenses.push({id:uid(),desc,amount,currency,paidBy:person,date,_ratio:ratio,_participants:participants});
   });
 
   return {expenses,newPeople:[...allPeople].filter(p=>!people.includes(p)),errors};
+}
+
+/* ══ LOGIN ════════════════════════════════════ */
+function LoginScreen(){
+  const [loading,setLoading]=useState(false);
+  const [err,setErr]=useState('');
+  const signIn=async()=>{
+    setLoading(true);setErr('');
+    try{
+      await _auth.signInWithPopup(new firebase.auth.GoogleAuthProvider());
+    }catch(e){if(e.code!=='auth/popup-closed-by-user')setErr('Anmeldung fehlgeschlagen: '+e.message);}
+    setLoading(false);
+  };
+  return(
+    <div style={{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',padding:'1rem'}}>
+      <div style={{background:'var(--bg)',border:'1.5px solid var(--border2)',borderRadius:24,padding:'2.5rem',maxWidth:380,width:'100%',textAlign:'center'}}>
+        <h1 style={{fontSize:42,fontWeight:800,letterSpacing:'-0.05em',marginBottom:6}}>split<span style={{color:'var(--accent)'}}>!</span></h1>
+        <p style={{fontSize:13,color:'var(--text2)',fontWeight:600,marginBottom:'2rem'}}>Melde dich an um loszulegen</p>
+        <button onClick={signIn} disabled={loading} style={{width:'100%',padding:'12px 20px',borderRadius:999,background:'var(--text)',color:'var(--bg)',border:'none',fontSize:15,fontWeight:700,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',gap:10,opacity:loading?0.7:1}}>
+          <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#FFC107" d="M43.6 20H24v8h11.3C33.6 33.1 29.3 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3 0 5.8 1.1 7.9 3l5.7-5.7C34.1 6.5 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20c11 0 20-8.9 20-20 0-1.3-.1-2.7-.4-4z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.5 16.1 18.9 13 24 13c3 0 5.8 1.1 7.9 3l5.7-5.7C34.1 6.5 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-1.9 13.5-5l-6.2-5.2C29.5 35.6 26.8 36.5 24 36.5c-5.2 0-9.6-3.4-11.2-8.1l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20H24v8h11.3c-.8 2.3-2.3 4.3-4.3 5.8l6.2 5.2C40.5 35.8 44 30.3 44 24c0-1.3-.1-2.7-.4-4z"/></svg>
+          {loading?'Anmelden…':'Mit Google anmelden'}
+        </button>
+        {err&&<p style={{fontSize:12,color:'var(--danger)',fontWeight:700,marginTop:12}}>{err}</p>}
+      </div>
+    </div>
+  );
 }
 
 /* ══ GROUPS OVERVIEW ══════════════════════════ */
@@ -255,10 +320,10 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
 
   const exportCsv=()=>{
     if(expenses.length===0){showToast('Keine Ausgaben zum Exportieren');return;}
-    const rows=[['Person','Beschreibung','Betrag','Währung','Aufteilverhältnis','Datum']];
+    const rows=[['Person','Beschreibung','Betrag','Währung','Aufteilverhältnis','Datum','Beteiligte']];
     [...expenses].sort((a,b)=>a.date<b.date?1:-1).forEach(e=>{
-      const ratio=e.amount!==0?Math.round(e.splits[e.paidBy]/e.amount*100)/100:'';
-      rows.push([e.paidBy,e.desc,e.amount,e.currency,ratio,fmtDate(e.date)]);
+      const ratio=e.amount!==0?Math.round((e.splits[e.paidBy]||0)/e.amount*10000)/10000:'';
+      rows.push([csvText(e.paidBy),csvText(e.desc),e.amount,e.currency,ratio,fmtDate(e.date),csvText(Object.keys(e.splits).join(', '))]);
     });
     const csv=rows.map(r=>r.join(';')).join('\n');
     const blob=new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'});
@@ -314,8 +379,17 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
     setPeople([...people,n]);setNewPerson('');showToast(`${n} hinzugefügt ✓`);
   };
   const removePerson=p=>{
+    // Nur entfernen, wenn nichts mehr an der Person hängt – sonst gingen die Salden nicht mehr auf
+    const paid=expenses.filter(e=>e.paidBy===p).length;
+    const shares=expenses.filter(e=>e.paidBy!==p&&p in (e.splits||{})).length;
+    const pays=payments.filter(x=>x.from===p||x.to===p).length;
+    if(paid||shares||pays){
+      const lines=[paid&&`• ${paid} selbst bezahlte Ausgabe(n)`,shares&&`• ${shares} Beteiligung(en) an anderen Ausgaben`,pays&&`• ${pays} Zahlung(en)`].filter(Boolean);
+      alert(`${p} kann nicht entfernt werden, solange noch Einträge an der Person hängen:\n${lines.join('\n')}\n\nBitte diese zuerst bearbeiten oder löschen.`);
+      return;
+    }
     if(!window.confirm(`${p} entfernen?`))return;
-    onUpdate({...group,people:people.filter(x=>x!==p),expenses:expenses.filter(e=>e.paidBy!==p)});
+    setPeople(people.filter(x=>x!==p));
     showToast(`${p} entfernt`);
   };
 
@@ -326,13 +400,18 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
   };
 
   const openEdit=e=>{
+    const shares=Object.values(e.splits);
+    // Gespeicherten Modus verwenden; bei alten Einträgen ohne Modus erkennen, ob gleichmäßig aufgeteilt wurde
+    const tol=1/10**curDecimals(e.currency)+1e-9;
+    const mode=e.splitMode||(shares.length&&shares.every(x=>Math.abs(x-shares[0])<=tol)?'equal':'custom');
     const pctSplits={};
-    Object.entries(e.splits).forEach(([p,share])=>{pctSplits[p]=(e.amount!==0?(share/e.amount*100):0).toFixed(1);});
+    if(e.pctSplits)Object.entries(e.pctSplits).forEach(([p,v])=>{pctSplits[p]=String(v);});
+    else Object.entries(e.splits).forEach(([p,share])=>{pctSplits[p]=(e.amount!==0?(share/e.amount*100):0).toFixed(1);});
     setEditingId(e.id);
     setForm({
       desc:e.desc, amount:String(e.amount), currency:e.currency,
       paidBy:e.paidBy, participants:Object.keys(e.splits),
-      splitMode:'custom',
+      splitMode:mode,
       customSplits:Object.fromEntries(Object.entries(e.splits).map(([k,v])=>[k,String(v)])),
       pctSplits,
       date:e.date&&e.date.match(/^\d{4}-\d{2}-\d{2}$/)?e.date:new Date().toISOString().slice(0,10),
@@ -347,21 +426,25 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
     const cat=EXPENSE_CATEGORIES.find(c=>c.id===form.category);
     const descFinal=form.desc.trim()||(cat?cat.label:'');
     if(!descFinal||form.amount===''||form.amount===undefined||!form.paidBy||form.participants.length===0){alert('Bitte Betrag, Zahler und beteiligte Personen ausfüllen.');return;}
-    const amt=parseFloat(form.amount);
-    let splits={};
+    const amt=roundCur(parseFloat(form.amount),form.currency);
+    if(isNaN(amt)){alert('Ungültiger Betrag.');return;}
+    let splits={},pctStore=null;
     if(form.splitMode==='equal'){
-      const sh=amt/form.participants.length;
-      form.participants.forEach(p=>splits[p]=sh);
+      splits=distribute(amt,Object.fromEntries(form.participants.map(p=>[p,1])),form.currency);
     } else if(form.splitMode==='percent'){
       const totalPct=form.participants.reduce((s,p)=>s+(parseFloat(form.pctSplits[p])||0),0);
       if(Math.abs(totalPct-100)>0.1){alert(`Prozente müssen 100% ergeben (aktuell: ${totalPct.toFixed(1)}%)`);return;}
-      form.participants.forEach(p=>{splits[p]=Math.round(amt*(parseFloat(form.pctSplits[p])||0)/100*100)/100;});
+      pctStore=Object.fromEntries(form.participants.map(p=>[p,parseFloat(form.pctSplits[p])||0]));
+      splits=distribute(amt,pctStore,form.currency);
     } else {
-      const total=Object.values(form.customSplits).reduce((s,v)=>s+(parseFloat(v)||0),0);
-      if(Math.abs(total-amt)>0.02){alert('Summe stimmt nicht überein.');return;}
-      splits=Object.fromEntries(Object.entries(form.customSplits).map(([k,v])=>[k,parseFloat(v)||0]));
+      // Nur aktuell ausgewählte Beteiligte zählen (abgewählte Personen behielten sonst ihren alten Betrag)
+      const vals=form.participants.map(p=>[p,roundCur(parseFloat(form.customSplits[p])||0,form.currency)]).filter(([,v])=>v!==0);
+      const total=vals.reduce((s,[,v])=>s+v,0);
+      if(Math.abs(total-amt)>0.5/10**curDecimals(form.currency)){alert(`Summe der Beträge (${fmtAmt(total,form.currency)}) stimmt nicht mit dem Betrag (${fmtAmt(amt,form.currency)}) überein.`);return;}
+      splits=Object.fromEntries(vals);
     }
-    const entry={id:editingId||uid(),desc:descFinal,amount:amt,currency:form.currency,paidBy:form.paidBy,splits,date:form.date||new Date().toISOString().slice(0,10),vormerkung:form.vormerkung||false,category:form.category||null};
+    if(Object.keys(splits).length===0){alert('Mindestens eine Person muss einen Anteil haben.');return;}
+    const entry={id:editingId||uid(),desc:descFinal,amount:amt,currency:form.currency,paidBy:form.paidBy,splits,splitMode:form.splitMode,pctSplits:pctStore,date:form.date||new Date().toISOString().slice(0,10),vormerkung:form.vormerkung||false,category:form.category||null};
     if(editingId){
       setExpenses(ex=>ex.map(e=>e.id===editingId?entry:e));
       showToast('Ausgabe aktualisiert ✓');
@@ -385,20 +468,19 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
       try{
         const {expenses:imported,newPeople,errors}=parseCsv(ev.target.result,people);
         if(errors.length>0&&imported.length===0){alert('Import-Fehler:\n'+errors.join('\n'));return;}
-        // Resolve remaining splits among all people (existing + new)
+        // Aufteilung auflösen: Zahler trägt Anteil „Aufteilverhältnis“, der Rest geht gleichmäßig
+        // an die Beteiligten (Spalte „Beteiligte“) bzw. – ohne diese Spalte – an alle Personen der Gruppe
         const allPeople=[...people,...newPeople];
-        const resolved=imported.map(exp=>{
-          const ratio=exp._ratio??1;
-          const payerShare=exp.splits[exp.paidBy];
-          const remaining=exp.amount-payerShare;
-          const others=allPeople.filter(p=>p!==exp.paidBy);
-          const splits={...exp.splits};
-          if(others.length>0&&remaining>0.005){
-            const perPerson=Math.round(remaining/others.length*100)/100;
-            others.forEach(p=>splits[p]=(splits[p]||0)+perPerson);
+        const resolved=imported.map(({_ratio,_participants,...exp})=>{
+          const parts=_participants||allPeople;
+          const others=parts.filter(p=>p!==exp.paidBy);
+          const weights={};
+          if(others.length===0){weights[exp.paidBy]=1;}
+          else{
+            weights[exp.paidBy]=_ratio;
+            others.forEach(p=>weights[p]=(1-_ratio)/others.length);
           }
-          const {_ratio,...clean}=exp;
-          return{...clean,splits};
+          return{...exp,splits:distribute(exp.amount,weights,exp.currency),splitMode:'custom',pctSplits:null,vormerkung:false,category:null};
         });
         onUpdate({...group,people:allPeople,expenses:[...expenses,...resolved]});
         let msg=`${resolved.length} Ausgaben importiert`;
@@ -441,8 +523,8 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
   const totalTxCount=usedCurrencies.reduce((s,c)=>s+(settlementByCurrency[c]?.transactions.length||0),0);
 
   const customTotal=useMemo(()=>
-    form.splitMode==='custom'?Object.values(form.customSplits).reduce((s,v)=>s+(parseFloat(v)||0),0):0,
-  [form.customSplits,form.splitMode]);
+    form.splitMode==='custom'?form.participants.reduce((s,p)=>s+(parseFloat(form.customSplits[p])||0),0):0,
+  [form.customSplits,form.splitMode,form.participants]);
 
   const pctTotal=useMemo(()=>
     form.splitMode==='percent'?form.participants.reduce((s,p)=>s+(parseFloat(form.pctSplits[p])||0),0):0,
@@ -687,7 +769,7 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
                 return(
                 <div key={e.id} className="card" style={e.vormerkung?{border:'2px dashed #D4741A',background:'#FDF3E8'}:{}}>
                   {e.vormerkung&&(
-                    <div style={{display:'flex',alignItems:'center',gap:6,marginBottom:8,padding:'5px 10px',background:'#D4741A',borderRadius:'var(--radius)',margin:'-0.1rem -0.1rem 10px -0.1rem',borderRadius:'var(--radius-lg) var(--radius-lg) 0 0'}}>
+                    <div style={{display:'flex',alignItems:'center',gap:6,marginBottom:8,padding:'5px 10px',background:'#D4741A',margin:'-0.1rem -0.1rem 10px -0.1rem',borderRadius:'var(--radius-lg) var(--radius-lg) 0 0'}}>
                       <span style={{fontSize:14}}>📌</span>
                       <span style={{fontSize:12,fontWeight:800,color:'#fff',letterSpacing:'0.05em',textTransform:'uppercase'}}>Vormerkung – nicht in Verrechnung</span>
                     </div>
@@ -724,9 +806,9 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
           <div style={{marginTop:'1.5rem',background:'var(--bg2)',borderRadius:'var(--radius)',padding:'10px 14px'}}>
             <p style={{fontSize:11,fontWeight:700,color:'var(--text3)',marginBottom:4}}>CSV-FORMAT FÜR IMPORT</p>
             <p style={{fontSize:11,fontFamily:'monospace',color:'var(--text2)',lineHeight:1.8}}>
-              Person;Beschreibung;Betrag;Währung;Aufteilverhältnis;Datum<br/>
-              Anna;Hotel;180;EUR;0.33;15.07.2024<br/>
-              <span style={{color:'var(--text3)'}}>Datum: MM.TT.JJ · TT.MM.JJJJ · JJJJ-MM-TT · Aufteilverhältnis: 0–1</span>
+              Person;Beschreibung;Betrag;Währung;Aufteilverhältnis;Datum;Beteiligte<br/>
+              Anna;Hotel;180;EUR;0.33;15.07.2024;Anna, Ben, Clara<br/>
+              <span style={{color:'var(--text3)'}}>Datum: TT.MM.JJ · TT.MM.JJJJ · JJJJ-MM-TT · Aufteilverhältnis (Anteil des Zahlers): 0–1 · Beteiligte optional, sonst alle</span>
             </p>
           </div>
         </div>
