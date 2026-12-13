@@ -7,9 +7,10 @@
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
-<script src="https://unpkg.com/react@18/umd/react.development.js"></script>
-<script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
-<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<!-- Versionen immer exakt pinnen (Babel 8 hat im Juni 2026 die App lahmgelegt) -->
+<script src="https://unpkg.com/@babel/standalone@7.29.7/babel.min.js"></script>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
 :root{
@@ -22,13 +23,12 @@
 }
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg3);color:var(--text);min-height:100vh;}
 #root{max-width:700px;margin:0 auto;padding:2rem 1rem 5rem;}
-input[type=text],input[type=number],select,textarea{
+input[type=text],input[type=number],select{
   font-family:inherit;font-size:14px;border:1.5px solid var(--border2);
   border-radius:var(--radius);padding:9px 13px;background:var(--bg);
   color:var(--text);outline:none;width:100%;transition:border-color .15s,box-shadow .15s;
 }
-input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(212,116,26,.12);}
-textarea{resize:vertical;min-height:80px;}
+input:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(212,116,26,.12);}
 button{font-family:inherit;font-size:14px;cursor:pointer;border-radius:var(--radius);border:1.5px solid var(--border2);padding:9px 18px;background:transparent;color:var(--text);transition:background .15s,transform .1s;}
 button:hover{background:var(--bg2);}
 button:active{transform:scale(.97);}
@@ -52,10 +52,6 @@ button:active{transform:scale(.97);}
 .empty{text-align:center;padding:2.5rem;color:var(--text3);font-size:14px;font-weight:600;background:var(--bg2);border-radius:var(--radius-lg);}
 .chip{display:inline-flex;align-items:center;gap:5px;padding:5px 13px;border-radius:999px;font-size:12px;font-weight:700;border:1.5px solid var(--border2);cursor:pointer;user-select:none;transition:all .12s;background:var(--bg);color:var(--text2);}
 .chip.selected{background:var(--accent);color:#fff;border-color:var(--accent);}
-.star{font-size:28px;cursor:pointer;line-height:1;transition:transform .1s;color:var(--border2);}
-.star:hover,.star.active{color:#E8A020;}
-.star:hover{transform:scale(1.18);}
-.divider{border:none;border-top:1.5px solid var(--border);margin:2.5rem 0;}
 .toast{position:fixed;bottom:1.5rem;left:50%;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:9px 22px;border-radius:999px;font-size:13px;font-weight:700;pointer-events:none;opacity:0;transition:opacity .2s;z-index:999;white-space:nowrap;}
 .toast.show{opacity:1;}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
@@ -201,96 +197,6 @@ function parseCsv(text,people){
   });
 
   return {expenses,newPeople:[...allPeople].filter(p=>!people.includes(p)),errors};
-}
-
-/* ══ STARS ════════════════════════════════════ */
-function Stars({value,onChange,hovered,setHovered}){
-  return(
-    <div style={{display:'flex',gap:3}}>
-      {[1,2,3,4,5].map(n=>(
-        <span key={n} className={`star ${n<=(hovered||value)?'active':''}`}
-          onClick={()=>onChange(n)} onMouseEnter={()=>setHovered(n)} onMouseLeave={()=>setHovered(0)}>★</span>
-      ))}
-    </div>
-  );
-}
-
-/* ══ LOGIN ════════════════════════════════════ */
-function LoginScreen(){
-  const [loading,setLoading]=useState(false);
-  const [err,setErr]=useState('');
-  const signIn=async()=>{
-    setLoading(true);setErr('');
-    try{
-      await _auth.signInWithPopup(new firebase.auth.GoogleAuthProvider());
-    }catch(e){if(e.code!=='auth/popup-closed-by-user')setErr('Anmeldung fehlgeschlagen: '+e.message);}
-    setLoading(false);
-  };
-  return(
-    <div style={{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',padding:'1rem'}}>
-      <div style={{background:'var(--bg)',border:'1.5px solid var(--border2)',borderRadius:24,padding:'2.5rem',maxWidth:380,width:'100%',textAlign:'center'}}>
-        <h1 style={{fontSize:42,fontWeight:800,letterSpacing:'-0.05em',marginBottom:6}}>split<span style={{color:'var(--accent)'}}>!</span></h1>
-        <p style={{fontSize:13,color:'var(--text2)',fontWeight:600,marginBottom:'2rem'}}>Melde dich an um loszulegen</p>
-        <button onClick={signIn} disabled={loading} style={{width:'100%',padding:'12px 20px',borderRadius:999,background:'var(--text)',color:'var(--bg)',border:'none',fontSize:15,fontWeight:700,cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',gap:10,opacity:loading?0.7:1}}>
-          <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#FFC107" d="M43.6 20H24v8h11.3C33.6 33.1 29.3 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3 0 5.8 1.1 7.9 3l5.7-5.7C34.1 6.5 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20c11 0 20-8.9 20-20 0-1.3-.1-2.7-.4-4z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.5 16.1 18.9 13 24 13c3 0 5.8 1.1 7.9 3l5.7-5.7C34.1 6.5 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-1.9 13.5-5l-6.2-5.2C29.5 35.6 26.8 36.5 24 36.5c-5.2 0-9.6-3.4-11.2-8.1l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20H24v8h11.3c-.8 2.3-2.3 4.3-4.3 5.8l6.2 5.2C40.5 35.8 44 30.3 44 24c0-1.3-.1-2.7-.4-4z"/></svg>
-          {loading?'Anmelden…':'Mit Google anmelden'}
-        </button>
-        {err&&<p style={{fontSize:12,color:'var(--danger)',fontWeight:700,marginTop:12}}>{err}</p>}
-      </div>
-    </div>
-  );
-}
-
-/* ══ REVIEWS ══════════════════════════════════ */
-function ReviewSection({reviews,onSave}){
-  const [name,setName]=useState('');
-  const [stars,setStars]=useState(0);
-  const [hovered,setHovered]=useState(0);
-  const [comment,setComment]=useState('');
-  const labels=['','Schlecht','Ausbaufähig','Ok','Gut','Ausgezeichnet'];
-  const submit=()=>{
-    if(!name.trim()){alert('Bitte Namen eintragen.');return;}
-    if(!stars){alert('Bitte Bewertung abgeben.');return;}
-    onSave([{id:Date.now(),name:name.trim(),stars,comment:comment.trim(),ts:new Date().toISOString()},...reviews]);
-    setName('');setStars(0);setComment('');showToast('Bewertung gespeichert ✓');
-  };
-  const del=id=>{if(!window.confirm('Bewertung löschen?'))return;onSave(reviews.filter(r=>r.id!==id));};
-  const avg=reviews.length?(reviews.reduce((s,r)=>s+r.stars,0)/reviews.length).toFixed(1):null;
-  const fmtDate=iso=>{const d=new Date(iso);return d.toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric'})+', '+d.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'});};
-  return(
-    <div style={{marginTop:'3rem'}}>
-      <hr className="divider"/>
-      <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-end',flexWrap:'wrap',gap:10,marginBottom:'1.5rem'}}>
-        <div>
-          <h2 style={{fontSize:22,fontWeight:800,letterSpacing:'-0.03em'}}>Bewertungen <span style={{color:'var(--accent)'}}>★</span></h2>
-          <p style={{fontSize:13,color:'var(--text2)',marginTop:3}}>Wie gefällt dir der Ausgaben-Splitter?</p>
-        </div>
-        {avg&&(<div style={{background:'#FDE8D0',borderRadius:'var(--radius-lg)',padding:'10px 18px',display:'flex',alignItems:'center',gap:8}}><span style={{color:'#E8A020',fontSize:22,lineHeight:1}}>★</span><span style={{fontSize:22,fontWeight:800,color:'#B05A10',letterSpacing:'-0.03em'}}>{avg}</span><span style={{fontSize:12,color:'#C07840',fontWeight:700}}>/5 · {reviews.length} {reviews.length===1?'Bewertung':'Bewertungen'}</span></div>)}
-      </div>
-      <div className="card" style={{marginBottom:'1.5rem',border:'1.5px solid var(--border2)'}}>
-        <p className="section-title" style={{marginBottom:16}}>Neue Bewertung</p>
-        <div style={{display:'flex',flexDirection:'column',gap:14}}>
-          <div><label className="label">Dein Name *</label><input type="text" placeholder="z.B. Max Mustermann" value={name} onChange={e=>setName(e.target.value)}/></div>
-          <div><label className="label">Bewertung *</label><Stars value={stars} onChange={setStars} hovered={hovered} setHovered={setHovered}/>{stars>0&&<p style={{fontSize:12,color:'var(--accent)',marginTop:5,fontWeight:700}}>{labels[stars]}</p>}</div>
-          <div><label className="label">Kommentar (optional)</label><textarea placeholder="Was gefällt dir?" value={comment} onChange={e=>setComment(e.target.value)}/></div>
-          <div style={{display:'flex',justifyContent:'flex-end'}}><button className="btn-accent" onClick={submit}>Speichern</button></div>
-        </div>
-      </div>
-      {reviews.length===0?<div className="empty">Noch keine Bewertungen ★</div>:(
-        <div style={{display:'flex',flexDirection:'column',gap:10}}>
-          {reviews.map(r=>(
-            <div key={r.id} className="card">
-              <div className="row" style={{justifyContent:'space-between',marginBottom:r.comment?10:0}}>
-                <div className="row" style={{gap:12}}><div className="avatar" style={{width:40,height:40,fontSize:13,background:'#FDE8D0',color:'#B05A10'}}>{initials(r.name)}</div><div><p style={{fontSize:14,fontWeight:800}}>{r.name}</p><p style={{fontSize:11,color:'var(--text3)',marginTop:1}}>{fmtDate(r.ts)}</p></div></div>
-                <div style={{display:'flex',alignItems:'center',gap:12}}><span style={{color:'#E8A020',fontSize:16,letterSpacing:1}}>{'★'.repeat(r.stars)}{'☆'.repeat(5-r.stars)}</span><button className="btn-sm btn-danger" onClick={()=>del(r.id)}>✕</button></div>
-              </div>
-              {r.comment&&<p style={{fontSize:14,color:'var(--text2)',lineHeight:1.6,paddingTop:10,borderTop:'1.5px solid var(--border)'}}>{r.comment}</p>}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
 }
 
 /* ══ GROUPS OVERVIEW ══════════════════════════ */
@@ -994,11 +900,12 @@ function App(){
         if(unsubSnapshotRef.current){unsubSnapshotRef.current();unsubSnapshotRef.current=null;}
         unsubSnapshotRef.current=docRef.onSnapshot(
           snap=>{
-            if(snap.exists){const d=snap.data();setDbData({groups:d.groups||[],reviews:d.reviews||[]});}
-            else{setDbData({groups:[],reviews:[]});}
+            // Übrige Felder (z. B. alte reviews) werden mitgeführt, damit set() sie nicht löscht
+            if(snap.exists){const d=snap.data();setDbData({...d,groups:d.groups||[]});}
+            else{setDbData({groups:[]});}
             setSyncState('ok');
           },
-          err=>{console.error('Firestore:',err.code,err.message);setSyncState('error');setDbData(d=>d||{groups:[],reviews:[]});}
+          err=>{console.error('Firestore:',err.code,err.message);setSyncState('error');setDbData(d=>d||{groups:[]});}
         );
       }else{
         if(unsubSnapshotRef.current){unsubSnapshotRef.current();unsubSnapshotRef.current=null;}
@@ -1021,7 +928,7 @@ function App(){
   if(user===null)return<LoginScreen/>;
   if(!dbData)return<div style={{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center'}}><p style={{fontSize:16,color:'var(--text3)',fontWeight:600}}>Daten werden geladen…</p></div>;
 
-  const {groups,reviews}=dbData;
+  const {groups}=dbData;
   const activeGroup=groups.find(g=>g.id===activeGroupId);
 
   /* Group mutators */
