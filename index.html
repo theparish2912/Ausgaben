@@ -611,14 +611,21 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
   const needsFetch=it=>combined&&it.currency!==baseCur&&!isPending(it)&&((fx[it.currency]||{}).mode||'daily')==='daily'&&rateFor(it)===null;
   const runFxFetch=async force=>{
     if(force)fxTried.current.clear();
-    const keys=[...new Set([...expenses,...payments].filter(needsFetch).map(it=>`${it.currency}|${it.date}`))].filter(k=>!fxTried.current.has(k));
-    if(!keys.length)return;
+    const allKeys=[...new Set([...expenses,...payments].filter(needsFetch).map(it=>`${it.currency}|${it.date}`))];
+    if(!allKeys.length)return;
+    // Bereits ermittelte Tageskurse aus dem Gruppen-Speicher nehmen – dafür wird keine Anfrage gesendet
+    const cache=group.fxCache||{};
+    const got={};
+    allKeys.forEach(k=>{const c=cache[`${k}|${baseCur}`];if(c&&c.rate>0)got[k]=c;});
+    const keys=allKeys.filter(k=>!got[k]&&!fxTried.current.has(k));
     keys.forEach(k=>fxTried.current.add(k));
-    setFxState({loading:true,error:''});
-    const got={};let failed=0;
-    for(const k of keys){
-      const [cur,date]=k.split('|');
-      try{got[k]=await fetchFxRate(date,cur,baseCur);}catch(e){failed++;console.warn(e.message);}
+    let failed=0;const fetched={};
+    if(keys.length){
+      setFxState({loading:true,error:''});
+      for(const k of keys){
+        const [cur,date]=k.split('|');
+        try{got[k]=fetched[`${k}|${baseCur}`]=await fetchFxRate(date,cur,baseCur);}catch(e){failed++;console.warn(e.message);}
+      }
     }
     if(Object.keys(got).length){
       // Auf den aktuellsten Gruppenstand anwenden, damit zwischenzeitliche Änderungen nicht verloren gehen
@@ -628,7 +635,7 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
         if(!r||it.currency===baseCur||isPending(it)||(it.fxSource==='manual'&&it.fxBase===baseCur))return it;
         return{...it,fxRate:r.rate,fxDate:r.date,fxBase:baseCur,fxSource:'api'};
       };
-      up({...g,expenses:(g.expenses||[]).map(patch),payments:(g.payments||[]).map(patch)});
+      up({...g,fxCache:{...(g.fxCache||{}),...fetched},expenses:(g.expenses||[]).map(patch),payments:(g.payments||[]).map(patch)});
     }
     setFxState({loading:false,error:failed?`${failed} Kurs(e) konnten nicht abgerufen werden – Internetverbindung prüfen oder fixen/manuellen Kurs nutzen.`:''});
   };
@@ -931,7 +938,7 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
                         {combined&&e.currency!==baseCur&&!isPending(e)&&(()=>{const r=rateFor(e);return(
                           <p style={{fontSize:11,fontWeight:700,color:r===null?'var(--danger)':'var(--text3)'}}
                             title={r===null?'':`Kurs ${r} (${e.fxSource==='manual'?'manuell':(fx[e.currency]||{}).mode==='fixed'?'fix':'EZB '+(e.fxDate||'')})`}>
-                            {r===null?'Kurs fehlt':`≈ ${fmtAmt(e.amount*r,baseCur)}`}
+                            {r===null?'Kurs fehlt':`≈ ${fmtAmt(e.amount*r,baseCur)} (1 ${e.currency} = ${r.toFixed(4)} ${(CURRENCIES.find(c=>c.code===baseCur)||{}).symbol||baseCur})`}
                           </p>);})()}
                       </div>
                     </div>
