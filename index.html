@@ -196,6 +196,212 @@ function simplifyDebts(balances){
   return txs;
 }
 
+/* ══ PDF-EXPORT ══════════════════════════════ */
+// jsPDF + AutoTable werden erst beim ersten Export geladen (Versionen exakt gepinnt)
+const PDF_LIBS=[
+  'https://unpkg.com/jspdf@2.5.2/dist/jspdf.umd.min.js',
+  'https://unpkg.com/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js'
+];
+let _pdfLibPromise=null;
+function loadPdfLib(){
+  if(window.jspdf&&window.jspdf.jsPDF&&window.jspdf.jsPDF.API.autoTable)return Promise.resolve(window.jspdf.jsPDF);
+  if(!_pdfLibPromise){
+    const load=src=>new Promise((res,rej)=>{
+      const sc=document.createElement('script');sc.src=src;sc.async=true;
+      sc.onload=res;sc.onerror=()=>rej(new Error('PDF-Bibliothek konnte nicht geladen werden'));
+      document.head.appendChild(sc);
+    });
+    _pdfLibPromise=PDF_LIBS.reduce((p,src)=>p.then(()=>load(src)),Promise.resolve())
+      .then(()=>window.jspdf.jsPDF)
+      .catch(e=>{_pdfLibPromise=null;throw e;});
+  }
+  return _pdfLibPromise;
+}
+// Standard-PDF-Schriften kennen nur Westeuropäisch (WinAnsi) – andere Zeichen (Emojis, Pfeile …) ersetzen
+const WINANSI_EXTRA='€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ';
+function pdfText(v){
+  return String(v??'').replace(/[→➔➡]/g,'->').replace(/[−]/g,'-').replace(/[≈]/g,'~')
+    .split('').filter(ch=>{const c=ch.charCodeAt(0);return c<0xD800||c>0xDFFF;}).join('')
+    .replace(/[^\x00-\xFF]/g,ch=>WINANSI_EXTRA.includes(ch)?ch:'')
+    .replace(/[️‍]/g,'').trim();
+}
+function pdfNum(v,cur){const d=curDecimals(cur);return Number(v).toLocaleString('de-DE',{minimumFractionDigits:d,maximumFractionDigits:d});}
+function pdfMoney(v,cur){return `${pdfNum(v,cur)} ${cur}`;}
+function pdfSigned(v,cur){const r=roundCur(v,cur);return (r>0?'+':r<0?'-':'')+pdfMoney(Math.abs(r),cur);}
+
+/* Erzeugt das PDF. data: {group,people,expenses,payments,combined,baseCur,fx,settleCurs,settlementByCurrency,rateFor} */
+function buildSettlementPdf(jsPDF,data){
+  const {group,people,expenses,payments,combined,baseCur,fx,settleCurs,settlementByCurrency,rateFor}=data;
+  const doc=new jsPDF({unit:'mm',format:'a4'});
+  const W=doc.internal.pageSize.getWidth(),H=doc.internal.pageSize.getHeight(),M=14;
+  const ACCENT=[212,116,26],DARK=[26,18,8],GREY=[138,112,80],LIGHT=[253,243,232];
+  const today=new Date().toISOString().slice(0,10);
+  const byDate=(a,b)=>a.date<b.date?-1:a.date>b.date?1:0;
+  const catLabel=e=>{const c=EXPENSE_CATEGORIES.find(x=>x.id===e.category);return c?c.label:'';};
+  const fxNote=e=>e.fxSource==='manual'?' (manuell)':((fx[e.currency]||{}).mode==='fixed'?' (fix)':'');
+  let y=M;
+
+  const ensure=h=>{if(y+h>H-18){doc.addPage();y=M+4;}};
+  const heading=(txt,size=12)=>{
+    ensure(14);
+    doc.setFont('helvetica','bold');doc.setFontSize(size);doc.setTextColor(...DARK);
+    doc.text(pdfText(txt),M,y);y+=2;
+    doc.setDrawColor(...ACCENT);doc.setLineWidth(0.4);doc.line(M,y,W-M,y);y+=4;
+  };
+  const table=opts=>{
+    doc.autoTable({
+      startY:y,margin:{left:M,right:M,bottom:18},theme:'striped',
+      styles:{font:'helvetica',fontSize:8,cellPadding:1.6,textColor:DARK,overflow:'linebreak'},
+      headStyles:{fillColor:ACCENT,textColor:255,fontStyle:'bold'},
+      footStyles:{fillColor:LIGHT,textColor:DARK,fontStyle:'bold'},
+      alternateRowStyles:{fillColor:[250,246,240]},
+      ...opts
+    });
+    y=doc.lastAutoTable.finalY+7;
+  };
+
+  /* ── Kopf wie bei einer Rechnung ── */
+  doc.setFont('helvetica','bold');doc.setFontSize(22);doc.setTextColor(...DARK);
+  doc.text('split',M,y+8);
+  doc.setTextColor(...ACCENT);doc.text('!',M+doc.getTextWidth('split'),y+8);
+  doc.setFontSize(18);doc.setTextColor(...DARK);
+  doc.text('Abrechnung',W-M,y+8,{align:'right'});
+  y+=16;
+
+  const included=expenses.filter(e=>!e.vormerkung&&!isPending(e));
+  const dates=[...included,...payments].map(x=>x.date).filter(Boolean).sort();
+  const meta=[
+    ['Gruppe',pdfText(group.name)],
+    ['Erstellt am',today],
+    ['Zeitraum',dates.length?`${dates[0]} bis ${dates[dates.length-1]}`:'–'],
+    ['Verrechnung',combined?`Gemeinsam in ${baseCur} (alle Währungen umgerechnet)`:'Getrennt je Währung'],
+    ['Personen',pdfText(people.join(', '))],
+  ];
+  doc.setFontSize(9);
+  meta.forEach(([k,v])=>{
+    doc.setFont('helvetica','bold');doc.setTextColor(...GREY);doc.text(k,M,y);
+    doc.setFont('helvetica','normal');doc.setTextColor(...DARK);
+    const lines=doc.splitTextToSize(v,W-2*M-32);doc.text(lines,M+32,y);y+=4.6*lines.length;
+  });
+  y+=4;
+
+  /* ── Je Abrechnungswährung ein Abschnitt ── */
+  settleCurs.forEach((cur,ci)=>{
+    if(ci>0){doc.addPage();y=M+4;}
+    const st=settlementByCurrency[cur];if(!st)return;
+    const exps=included.filter(e=>combined?rateFor(e)!==null:e.currency===cur).sort(byDate);
+    const pays=payments.filter(p=>combined?rateFor(p)!==null:p.currency===cur).sort(byDate);
+    const rate=it=>combined?rateFor(it):1;
+    const total=exps.reduce((s,e)=>s+e.amount*rate(e),0);
+
+    heading(combined?`Abrechnung in ${cur}`:`Abrechnung ${cur}`,13);
+
+    // Summenbox
+    ensure(16);
+    doc.setFillColor(...LIGHT);doc.roundedRect(M,y,W-2*M,12,2,2,'F');
+    doc.setFont('helvetica','normal');doc.setFontSize(9);doc.setTextColor(...GREY);
+    doc.text(`${exps.length} ${exps.length===1?'Position':'Positionen'} · ${pays.length} ${pays.length===1?'Zahlung':'Zahlungen'}`,M+4,y+7.5);
+    doc.setFont('helvetica','bold');doc.setFontSize(12);doc.setTextColor(...DARK);
+    doc.text(`Gesamtausgaben: ${pdfMoney(total,cur)}`,W-M-4,y+7.8,{align:'right'});
+    y+=18;
+
+    // Positionen
+    heading('Positionen',10);
+    const shareTxt=e=>pdfText(Object.entries(e.splits).map(([p,v])=>`${p} ${pdfNum(v,e.currency)}`).join(', '));
+    const descTxt=e=>pdfText(catLabel(e)&&catLabel(e)!==e.desc?`${e.desc} (${catLabel(e)})`:e.desc);
+    if(exps.length===0){doc.setFont('helvetica','italic');doc.setFontSize(9);doc.setTextColor(...GREY);doc.text('Keine Positionen',M,y);y+=8;}
+    else if(combined){
+      table({
+        head:[['Nr.','Datum','Beschreibung','Bezahlt von','Anteile (Originalwährung)','Betrag','Kurs',`Betrag ${cur}`]],
+        body:exps.map((e,i)=>[i+1,e.date,descTxt(e),pdfText(e.paidBy),shareTxt(e),pdfMoney(e.amount,e.currency),
+          e.currency===cur?'–':`${rateFor(e).toLocaleString('de-DE',{minimumFractionDigits:4,maximumFractionDigits:4})}${fxNote(e)}`,
+          pdfMoney(e.amount*rateFor(e),cur)]),
+        foot:[[{content:'Summe',colSpan:7,styles:{halign:'right'}},pdfMoney(total,cur)]],
+        columnStyles:{0:{cellWidth:8},1:{cellWidth:18},5:{halign:'right'},6:{halign:'right',cellWidth:18},7:{halign:'right',fontStyle:'bold'}},
+        footStyles:{fillColor:LIGHT,textColor:DARK,fontStyle:'bold',halign:'right'},
+      });
+    } else {
+      table({
+        head:[['Nr.','Datum','Beschreibung','Bezahlt von','Anteile','Betrag']],
+        body:exps.map((e,i)=>[i+1,e.date,descTxt(e),pdfText(e.paidBy),shareTxt(e),pdfMoney(e.amount,cur)]),
+        foot:[[{content:'Summe',colSpan:5,styles:{halign:'right'}},pdfMoney(total,cur)]],
+        columnStyles:{0:{cellWidth:8},1:{cellWidth:20},5:{halign:'right',fontStyle:'bold'}},
+        footStyles:{fillColor:LIGHT,textColor:DARK,fontStyle:'bold',halign:'right'},
+      });
+    }
+
+    // Erfasste Zahlungen
+    if(pays.length){
+      heading('Bereits geleistete Zahlungen',10);
+      table({
+        head:[['Datum','Von','An','Notiz','Betrag'].concat(combined?['Kurs',`Betrag ${cur}`]:[])],
+        body:pays.map(p=>[p.date,pdfText(p.from),pdfText(p.to),pdfText(p.note||''),pdfMoney(p.amount,p.currency)]
+          .concat(combined?[p.currency===cur?'–':rateFor(p).toLocaleString('de-DE',{minimumFractionDigits:4,maximumFractionDigits:4}),pdfMoney(p.amount*rateFor(p),cur)]:[])),
+        columnStyles:combined?{4:{halign:'right'},5:{halign:'right'},6:{halign:'right'}}:{4:{halign:'right'}},
+      });
+    }
+
+    // Übersicht je Person
+    heading('Übersicht je Person',10);
+    const rows=people.map(p=>{
+      const paid=exps.filter(e=>e.paidBy===p).reduce((s,e)=>s+e.amount*rate(e),0);
+      const share=exps.reduce((s,e)=>s+(e.splits[p]||0)*rate(e),0);
+      const sent=pays.filter(x=>x.from===p).reduce((s,x)=>s+x.amount*rate(x),0);
+      const recv=pays.filter(x=>x.to===p).reduce((s,x)=>s+x.amount*rate(x),0);
+      const bal=st.balances[p]||0;
+      const status=bal>0.005?'bekommt':bal<-0.005?'schuldet':'ausgeglichen';
+      return[pdfText(p),pdfMoney(paid,cur),pdfMoney(share,cur),pdfMoney(sent,cur),pdfMoney(recv,cur),pdfSigned(bal,cur),status];
+    });
+    table({
+      head:[['Person','Bezahlt','Eigener Anteil','Zahlungen geleistet','Zahlungen erhalten','Saldo','']],
+      body:rows,
+      columnStyles:{1:{halign:'right'},2:{halign:'right'},3:{halign:'right'},4:{halign:'right'},5:{halign:'right',fontStyle:'bold'},6:{textColor:GREY}},
+    });
+
+    // Ausgleichszahlungen
+    heading('Offene Ausgleichszahlungen',10);
+    if(st.transactions.length===0){
+      doc.setFont('helvetica','bold');doc.setFontSize(10);doc.setTextColor(42,122,75);
+      doc.text('Alles ausgeglichen – keine offenen Zahlungen.',M,y);y+=9;
+    } else {
+      table({
+        head:[['Nr.','Wer','zahlt an','Betrag']],
+        body:st.transactions.map((t,i)=>[i+1,pdfText(t.from),pdfText(t.to),pdfMoney(t.amount,cur)]),
+        columnStyles:{0:{cellWidth:10},3:{halign:'right',fontStyle:'bold',textColor:[168,48,32]}},
+        theme:'grid',
+      });
+    }
+  });
+
+  /* ── Nicht berücksichtigte Einträge ── */
+  const left=[
+    ...expenses.filter(e=>e.vormerkung||isPending(e)).map(e=>[e.date,pdfText(e.desc),pdfText(e.paidBy),isPending(e)?'Betrag fehlt':pdfMoney(e.amount,e.currency),isPending(e)?'Vormerkung ohne Betrag':'Vormerkung']),
+    ...(combined?expenses.filter(e=>!e.vormerkung&&!isPending(e)&&rateFor(e)===null).map(e=>[e.date,pdfText(e.desc),pdfText(e.paidBy),pdfMoney(e.amount,e.currency),'Kurs fehlt']):[]),
+    ...(combined?payments.filter(p=>rateFor(p)===null).map(p=>[p.date,pdfText(`Zahlung ${p.from} an ${p.to}`),pdfText(p.from),pdfMoney(p.amount,p.currency),'Kurs fehlt']):[]),
+  ].sort((a,b)=>a[0]<b[0]?-1:1);
+  if(left.length){
+    heading('Nicht in der Abrechnung enthalten',10);
+    table({head:[['Datum','Beschreibung','Bezahlt von','Betrag','Grund']],body:left,columnStyles:{3:{halign:'right'}}});
+  }
+
+  if(combined&&settleCurs.length){
+    ensure(10);
+    doc.setFont('helvetica','italic');doc.setFontSize(7.5);doc.setTextColor(...GREY);
+    doc.text(doc.splitTextToSize(`Umrechnung in ${baseCur}: EZB-Referenzkurs zum Ausgabedatum (Wochenende/Feiertag: letzter Kurs davor), sofern nicht als „fix“ oder „manuell“ gekennzeichnet.`,W-2*M),M,y);
+  }
+
+  /* ── Fußzeile auf jeder Seite ── */
+  const n=doc.getNumberOfPages();
+  for(let i=1;i<=n;i++){
+    doc.setPage(i);
+    doc.setDrawColor(...ACCENT);doc.setLineWidth(0.3);doc.line(M,H-12,W-M,H-12);
+    doc.setFont('helvetica','normal');doc.setFontSize(7.5);doc.setTextColor(...GREY);
+    doc.text(pdfText(`${group.name} · Abrechnung vom ${today}`),M,H-7.5);
+    doc.text(`Seite ${i} von ${n}`,W-M,H-7.5,{align:'right'});
+  }
+  return doc;
+}
+
 /* ══ CSV PARSER ══════════════════════════════ */
 function parseCsv(text,people){
   // Trennzeichen ; oder , · Felder optional in Anführungszeichen
@@ -640,6 +846,18 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
     setFxState({loading:false,error:failed?`${failed} Kurs(e) konnten nicht abgerufen werden – Internetverbindung prüfen oder fixen/manuellen Kurs nutzen.`:''});
   };
   useEffect(()=>{runFxFetch(false);},[expenses,payments,combined,baseCur,fxKey]);
+  const [pdfBusy,setPdfBusy]=useState(false);
+  const exportPdf=async()=>{
+    if(settleCurs.length===0){showToast('Noch nichts abzurechnen');return;}
+    setPdfBusy(true);
+    try{
+      const jsPDF=await loadPdfLib();
+      const doc=buildSettlementPdf(jsPDF,{group,people,expenses,payments,combined,baseCur,fx,settleCurs,settlementByCurrency,rateFor});
+      doc.save(`${group.name.replace(/[^a-zA-Z0-9äöüÄÖÜß]/g,'_')}_Abrechnung_${new Date().toISOString().slice(0,10)}.pdf`);
+      showToast('PDF erstellt ✓');
+    }catch(e){console.error('PDF-Export:',e);showToast('PDF-Export fehlgeschlagen: '+e.message);}
+    setPdfBusy(false);
+  };
   const takeTodayRate=async cur=>{
     try{const r=await fetchFxRate(new Date().toISOString().slice(0,10),cur,baseCur);setFxCfg(cur,{mode:'fixed',rate:String(r.rate)});showToast(`Kurs vom ${r.date} übernommen ✓`);}
     catch(e){showToast('Kurs konnte nicht abgerufen werden');}
@@ -981,6 +1199,12 @@ function GroupDetail({group,onUpdate,onBack,personColorFn}){
       {/* ── ABRECHNUNG ── */}
       {tab==='settlement'&&(
         <div>
+          <div style={{display:'flex',justifyContent:'flex-end',marginBottom:'1rem'}}>
+            <button className="btn-accent" onClick={exportPdf} disabled={pdfBusy||settleCurs.length===0}>
+              {pdfBusy?'PDF wird erstellt…':'⤓ PDF-Abrechnung'}
+            </button>
+          </div>
+
           {/* Verrechnungs-Einstellungen */}
           <div className="card" style={{marginBottom:'1.5rem'}}>
             <p className="section-title">Verrechnung</p>
